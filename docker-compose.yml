@@ -1,0 +1,23 @@
+services:
+  fat16-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fat16-api:1.0
+    container_name: fat16-api
+    ports:
+      - "8080:8080"
+    environment:
+      FAT16_HOST: 0.0.0.0
+      FAT16_PORT: "8080"
+      FAT16_DATA_DIR: /data
+      # Import the bundled valid sample disks into the persistent volume on
+      # first boot (no-op once a disk of the same name exists).
+      FAT16_SEED_SAMPLES: "1"
+    volumes:
+      - fat16-data:/data
+    restart: unless-stopped
+
+volumes:
+  fat16-data:
+    driver: local

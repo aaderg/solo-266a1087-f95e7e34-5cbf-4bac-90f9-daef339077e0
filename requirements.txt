@@ -1,0 +1,2 @@
+# The service uses only the Python 3.11 standard library; there are no
+# third-party runtime dependencies. This file exists for tooling convenience.

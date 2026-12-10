@@ -1,0 +1,175 @@
+{
+  "bad-01-signature.img": {
+    "error": {
+      "detail": "missing 0xAA55 boot sector signature",
+      "error": "invalid_signature",
+      "offset": 510
+    },
+    "sha256": "d8631a6d20fcbedda8cbccdf512ca2adad112f158ad4096934a3fec54213be6c",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-02-bpb.img": {
+    "error": {
+      "detail": "bytes-per-sector 1000 is not a power of two in 512..4096",
+      "error": "invalid_bpb",
+      "offset": 11
+    },
+    "sha256": "1b5177865977c66f42ddf456dcc01abccb20d3ded0bbae77f117968fe6d79d2c",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-03-truncated.img": {
+    "error": {
+      "detail": "image truncated: BPB describes 8388608 bytes but only 8388095 are present",
+      "error": "truncated_image",
+      "offset": 8388095
+    },
+    "sha256": "2e02dd817317365289dde1e7b10418e95f76be7e0517f1a32882034e5c2982ce",
+    "size": 8388095,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-04-fat-mismatch.img": {
+    "error": {
+      "cluster": 5,
+      "detail": "dual FATs differ at entry 5 (FAT0=0xFF FAT1=0x00)",
+      "error": "fat_mismatch",
+      "offset": 16906
+    },
+    "sha256": "24778d0e7dcc3c6635745df10779d3b335cd3e408e9e1b1efd3162acc094314a",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-05-chain-loop.img": {
+    "error": {
+      "cluster": 2,
+      "detail": "cluster chain loops at cluster 2",
+      "error": "bad_cluster_chain"
+    },
+    "sha256": "c9d69e894a1445cfbc6e7150178ddb72b87fcfdd60552249266ea77a5883456a",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-06-directory-cycle.img": {
+    "error": {
+      "cluster": 5,
+      "detail": "directory cluster 5 is reachable from two parents (directory graph contains a cycle)",
+      "error": "directory_cycle"
+    },
+    "sha256": "99a5aeab46cf2bd70086e683e82d98154286719c9838a8bef69a90e7afa94895",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-07-bad-cluster.img": {
+    "error": {
+      "cluster": 8194,
+      "detail": "FAT points to cluster 8194 outside the data region",
+      "error": "bad_cluster_reference"
+    },
+    "sha256": "4231da171cc93e515cdba9182a9c6e7613797e39b4a9d740c862c60baed0e254",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-08-cross-linked.img": {
+    "error": {
+      "cluster": 3,
+      "detail": "cluster 3 is shared between 'ALPHA.TXT' and 'BETA.BIN'",
+      "error": "cross_linked_cluster"
+    },
+    "sha256": "37dad1078bef8b60e8c73fe785639c6d431dac39acff1e22246664c931432d89",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-09-orphan.img": {
+    "error": {
+      "cluster": 8,
+      "detail": "1 orphan cluster(s) with no directory entry; first is cluster 8",
+      "error": "orphan_cluster"
+    },
+    "sha256": "9ce3df45fc93702d26807ce97e63d54d097ba07737a3ad5cdb4d27cf6bb15819",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-10-dotdot-wrong.img": {
+    "error": {
+      "cluster": 5,
+      "detail": "directory at cluster 5: '..' points to cluster 99 instead of 0",
+      "error": "bad_directory_entry",
+      "offset": 52794
+    },
+    "sha256": "e5862c43fcf3b7130e2cb548fbfca721062a3797cf676de4dd333cfb68a4454b",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-11-length-mismatch.img": {
+    "error": {
+      "cluster": 2,
+      "detail": "file 'ALPHA.TXT' size 12338 needs 13 cluster(s) but its FAT chain has 3",
+      "error": "length_cluster_mismatch"
+    },
+    "sha256": "f7ca8bd4bea605f6e46af0a55416dbe1975bed6c55c6653751db5d258abbf773",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-12-bad-marker-referenced.img": {
+    "error": {
+      "cluster": 2,
+      "detail": "cluster 2 chains into a bad-cluster marker",
+      "error": "bad_cluster_reference"
+    },
+    "sha256": "101c60278e8e1822b84b1e60189e803c35f1c9eb0db5b1473457021a44d09947",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-13-fat12-sized.img": {
+    "error": {
+      "cluster": 2,
+      "detail": "only 1999 data clusters: FAT16 requires at least 4085 (smaller volumes are FAT12)",
+      "error": "bad_cluster_chain"
+    },
+    "sha256": "c2aa910eeabb1a68a4fdd98bf0d4c143b24c701070519783ccd8339163eca601",
+    "size": 1048576,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "valid-fragmented.img": {
+    "sha256": "c06bd66c5ec03e34f6a4bdc315965ad62275128a9fc3ad7b5a0acdc9b2609f05",
+    "size": 8388608,
+    "stats": {
+      "bad_clusters": 0,
+      "bytes_per_cluster": 1024,
+      "free_clusters": 8097,
+      "largest_contiguous_free": 850,
+      "total_clusters": 8143,
+      "used_clusters": 46
+    },
+    "valid": true,
+    "validation": "accepted"
+  },
+  "valid-small.img": {
+    "sha256": "ebf3a800163fe5d4aff64f78bb6adc4483b3c3ecc2560be188ba5ca9b08ee446",
+    "size": 8388608,
+    "stats": {
+      "bad_clusters": 0,
+      "bytes_per_cluster": 1024,
+      "free_clusters": 8137,
+      "largest_contiguous_free": 8137,
+      "total_clusters": 8143,
+      "used_clusters": 6
+    },
+    "valid": true,
+    "validation": "accepted"
+  }
+}
