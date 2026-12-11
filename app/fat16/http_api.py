@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import geometry as G
 from .editor import COPY_CHUNK
 from .errors import FatError, NotFoundError
+from .resize import resize_disk
 from .store import DiskStore
 
 DISK_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
@@ -100,6 +101,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         except FatError as exc:
             status = HTTPStatus.NOT_FOUND if exc.code == "not_found" else (
                 HTTPStatus.CONFLICT if exc.code == "conflict"
+                else HTTPStatus.BAD_REQUEST if exc.code == "bad_request"
                 else HTTPStatus.UNPROCESSABLE_ENTITY
             )
             self.send_error_json(exc, status)
@@ -113,7 +115,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._route_delete()
         except FatError as exc:
             status = HTTPStatus.NOT_FOUND if exc.code == "not_found" else (
-                HTTPStatus.UNPROCESSABLE_ENTITY
+                HTTPStatus.BAD_REQUEST if exc.code == "bad_request"
+                else HTTPStatus.UNPROCESSABLE_ENTITY
             )
             self.send_error_json(exc, status)
 
@@ -132,21 +135,18 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         # /disks/{name}
         if len(parts) == 2 and parts[0] == "disks":
-            h, parsed = self.store.parse(parts[1])
-            with h.lock.read_lock():
+            with self.store.read_parsed(parts[1]) as (h, parsed):
                 self.send_json(HTTPStatus.OK,
                                self._disk_info(parts[1], h, parsed))
             return
         # /disks/{name}/stats
         if len(parts) == 3 and parts[0] == "disks" and parts[2] == "stats":
-            h, parsed = self.store.parse(parts[1])
-            with h.lock.read_lock():
+            with self.store.read_parsed(parts[1]) as (h, parsed):
                 self.send_json(HTTPStatus.OK, parsed.stats())
             return
         # /disks/{name}/tree
         if len(parts) == 3 and parts[0] == "disks" and parts[2] == "tree":
-            h, parsed = self.store.parse(parts[1])
-            with h.lock.read_lock():
+            with self.store.read_parsed(parts[1]) as (h, parsed):
                 self.send_json(HTTPStatus.OK, parsed.tree())
             return
         # /disks/{name}/sha256
@@ -180,8 +180,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "root_entries": parsed.geo.root_entries,
                 "media": f"0x{parsed.geo.media:02X}",
             },
+            "volume_offset": getattr(parsed, "base_offset", 0),
         }
         info.update(parsed.stats())
+        card = getattr(parsed, "card", None)
+        if card is not None:
+            info["card"] = card.summary()
         return info
 
     def _handle_disk_sha256(self, name: str) -> None:
@@ -234,8 +238,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             return
         want_hash = self.query().get("sha256") == "1"
-        h, parsed = self.store.parse(name)
-        with h.lock.read_lock():
+        with self.store.read_parsed(name) as (h, parsed):
             entry = parsed.resolve(components)
             if entry.is_dir:
                 self.send_raw_error(
@@ -243,7 +246,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     f"{'/'.join(components)} is a directory",
                 )
                 return
-            editor = self._read_only_editor(h)
+            editor = self._read_only_editor(h, parsed)
             try:
                 digest = hashlib.sha256()
                 self.send_response(HTTPStatus.OK)
@@ -262,17 +265,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                     )
                     self.wfile.flush()
             finally:
-                editor.f.close()
+                editor.raw.close()
                 editor.f = None
+                editor.raw = None
 
-    def _read_only_editor(self, h):
-        from .editor import FatEditor
-        from .parser import parse_image
-        with open(h.path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            parsed = parse_image(f, size)
-        editor = FatEditor(h.path, parsed)
-        editor.f = open(h.path, "rb")
+    def _read_only_editor(self, h, parsed):
+        editor = h.open_editor(parsed)
+        editor.raw = open(h.path, "rb")
+        if editor.base:
+            from .io_util import Window
+            editor.f = Window(editor.raw, editor.base)
+        else:
+            editor.f = editor.raw
         editor.tmp_path = None
         return editor
 
@@ -288,6 +292,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         # /disks/{name}/compact
         if len(parts) == 3 and parts[0] == "disks" and parts[2] == "compact":
             self._handle_compact(parts[1])
+            return
+        # /disks/{name}/resize
+        if len(parts) == 3 and parts[0] == "disks" and parts[2] == "resize":
+            self._handle_resize(parts[1])
             return
         # /disks/{name}/directories/...
         if (len(parts) >= 4 and parts[0] == "disks"
@@ -315,8 +323,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_json(HTTPStatus.CREATED, result)
 
     def _handle_compact(self, name: str) -> None:
-        h, editor, parsed = self.store.open_editor(name)
-        with h.lock.write_lock():
+        with self.store.write_editor(name) as (h, editor, parsed):
             try:
                 editor.begin()
                 before = parsed.stats()
@@ -328,6 +335,81 @@ class ApiHandler(BaseHTTPRequestHandler):
             after = editor.parsed.stats()
         self.send_json(HTTPStatus.OK, {"before": before, "after": after})
 
+    def _resize_request(self, parsed) -> int:
+        """Read the requested FAT16 volume size in 512-byte sectors."""
+        values: dict[str, str] = dict(self.query())
+        length = self.content_length() or 0
+        if length:
+            if length > 64 * 1024:
+                raise FatError("resize request body is too large",
+                               code="bad_request")
+            body = self.rfile.read(length)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise FatError(f"invalid resize request body: {exc}",
+                               code="bad_request")
+            if not isinstance(payload, dict):
+                raise FatError("resize request body must be a JSON object",
+                               code="bad_request")
+            for key in ("sectors", "clusters", "size_bytes"):
+                if key in payload:
+                    values[key] = str(payload[key])
+        for key in ("sectors", "total_sectors"):
+            if key in values:
+                return self._positive_int(values[key], key)
+        if "clusters" in values:
+            clusters = self._positive_int(values["clusters"], "clusters")
+            geo = parsed.geo
+            # Round up so the resulting volume holds at least ``clusters``
+            # data clusters even when the FAT has to grow.
+            root_sectors = geo.root_dir_sectors
+            fat = max(1, geo.fat_size_sectors)
+            spc = geo.sectors_per_cluster
+            for _ in range(32):
+                sectors = (
+                    geo.reserved_sectors + geo.num_fats * fat + root_sectors
+                    + clusters * spc
+                )
+                layout = G.layout_for_sectors(
+                    sectors, geo.bytes_per_sector, spc, geo.reserved_sectors,
+                    geo.num_fats, geo.root_entries, fat_sectors_override=fat,
+                )
+                fat = layout["fat_size_sectors"]
+                if layout["total_clusters"] >= clusters:
+                    return sectors
+            raise FatError(
+                f"cannot express {clusters} clusters as a FAT16 volume",
+                code="bad_request",
+            )
+        if "size_bytes" in values:
+            size = self._positive_int(values["size_bytes"], "size_bytes")
+            if size % 512:
+                raise FatError(
+                    "size_bytes must be a multiple of 512", code="bad_request",
+                )
+            return size // 512
+        raise FatError(
+            "resize requires ?sectors=N (or clusters=/size_bytes=)",
+            code="bad_request",
+        )
+
+    @staticmethod
+    def _positive_int(raw: str, field: str) -> int:
+        try:
+            value = int(raw, 10)
+        except (TypeError, ValueError):
+            raise FatError(f"{field} must be an integer", code="bad_request")
+        if value <= 0:
+            raise FatError(f"{field} must be positive", code="bad_request")
+        return value
+
+    def _handle_resize(self, name: str) -> None:
+        with self.store.write_editor(name) as (h, editor, parsed):
+            target = self._resize_request(parsed)
+            result = resize_disk(h.path, parsed, target)
+        self.send_json(HTTPStatus.OK, result)
+
     def _handle_mkdir(self, name: str, raw_path: str) -> None:
         components = G.split_path(raw_path)
         if not components:
@@ -335,8 +417,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, "bad_request", "directory path required",
             )
             return
-        h, editor, parsed = self.store.open_editor(name)
-        with h.lock.write_lock():
+        with self.store.write_editor(name) as (h, editor, parsed):
             try:
                 editor.begin()
                 head = editor.create_directory(components)
@@ -364,8 +445,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             return
         contiguous = self.query().get("contiguous") == "1"
-        h, editor, parsed = self.store.open_editor(name)
-        with h.lock.write_lock():
+        with self.store.write_editor(name) as (h, editor, parsed):
             try:
                 editor.begin()
                 reader = self._LimitedReader(self.rfile, length)
@@ -409,8 +489,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, "bad_request", "file path required",
             )
             return
-        h, editor, parsed = self.store.open_editor(name)
-        with h.lock.write_lock():
+        with self.store.write_editor(name) as (h, editor, parsed):
             try:
                 editor.begin()
                 editor.delete_entry(components)

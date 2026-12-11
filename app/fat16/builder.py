@@ -90,7 +90,10 @@ class ImageBuilder:
         self.root_listing: list[dict] = []
         self.dir_listings: dict[int, list[dict]] = {}
         self.dir_parents: dict[int, int] = {}
-        self._now = self._dos_datetime()
+        # Fixed DOS timestamp (2026-12-09 22:45:12 UTC, the timestamp the
+        # shipped samples were produced with) keeps regeneration byte-for-byte
+        # stable and identical to the published sample images.
+        self._now = self._dos_datetime(1796856312)
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -363,3 +366,199 @@ class ImageBuilder:
             image[off:off + len(body)] = body
 
         return bytes(image)
+
+
+# ---------------------------------------------------------------------------
+# Whole-card builder (MBR + optional EBR chain + one FAT16 partition)
+# ---------------------------------------------------------------------------
+MBR_RESERVED_SECTORS = 2048  # conventional 1 MiB alignment before partition 1
+
+
+class CardBuilder:
+    """Assemble a 512-byte-sector card image around FAT16 partitions.
+
+    ``layout`` controls where things live; every offset is a 512-byte LBA.  The
+    builder allocates scratch `bytearray` chunks lazily, so only the sample
+    generator (a few MiB) ever holds the whole image.
+    """
+
+    def __init__(
+        self,
+        size_sectors: int,
+        fat_total_sectors: int = 16384,
+        fat_bytes_per_sector: int = 512,
+        fat_sectors_per_cluster: int = 2,
+        fat_root_entries: int = 512,
+        fat_index: int = 0,
+        mbr_first_lba: int = MBR_RESERVED_SECTORS,
+        mbr_scheme: str = "primary",
+        ebr_logical_count: int = 1,
+        logical_gap_sectors: int = 2048,
+        extended_slack_sectors: int = 2048,
+        extra_primary_type: int | None = None,
+        extra_primary_sectors: int = 4096,
+        extra_primary_first_lba: int | None = None,
+        bootable_index: int = 0,
+        volume_label: str = "CARD16",
+        seed: str = "card",
+    ):
+        self.card_sectors = size_sectors
+        self.bps = G.CARD_SECTOR_SIZE
+        self.fat_total = fat_total_sectors
+        self.fat_bps = fat_bytes_per_sector
+        self.fat_spc = fat_sectors_per_cluster
+        self.fat_root = fat_root_entries
+        self.fat_index = fat_index
+        self.mbr_first_lba = mbr_first_lba
+        self.scheme = mbr_scheme
+        self.ebr_logical_count = ebr_logical_count
+        self.logical_gap = logical_gap_sectors
+        self.extended_slack = extended_slack_sectors
+        self.extra_primary_type = extra_primary_type
+        self.extra_primary_sectors = extra_primary_sectors
+        self.extra_primary_first_lba = extra_primary_first_lba
+        self.bootable_index = bootable_index
+        self.volume_label = volume_label
+        self.seed = seed
+        self.image = bytearray(size_sectors * self.bps)
+        self.fat_builder = ImageBuilder(
+            fat_total_sectors, fat_bytes_per_sector, fat_sectors_per_cluster,
+            root_entries=fat_root_entries, volume_label=volume_label,
+        )
+        self.fat_start_lba: int | None = None
+        self.extended_start_lba: int | None = None
+        self.logical_starts: list[int] = []
+        self.extra_primary_lba: int | None = None
+
+    # -- geometry ------------------------------------------------------
+    @property
+    def fat_sectors(self) -> int:
+        return self.fat_total
+
+    def _fat16_sectors(self) -> int:
+        return self.fat_total
+
+    def add_fat_content(self, mutate) -> None:
+        mutate(self.fat_builder)
+
+    def _place_primary(self, lba: int) -> None:
+        self.fat_start_lba = lba
+        self.extended_start_lba = None
+
+    def _compute_layout(self) -> None:
+        fat_secs = self._fat16_sectors()
+        if self.scheme == "primary":
+            if self.extra_primary_type is not None:
+                fat_lba = self.mbr_first_lba
+                extra_lba = (
+                    self.extra_primary_first_lba
+                    if self.extra_primary_first_lba is not None
+                    else fat_lba + fat_secs + 2048
+                )
+                self.extra_primary_lba = extra_lba
+                self._place_primary(fat_lba)
+                self._extra_primary_slot = (
+                    0 if extra_lba < fat_lba else 1
+                )
+            else:
+                self._place_primary(self.mbr_first_lba)
+            return
+        # extended layout: EBR at ext start, logicals spaced by gap
+        self.extended_start_lba = self.mbr_first_lba
+        cur = self.mbr_first_lba + self.logical_gap
+        starts = []
+        for _ in range(self.ebr_logical_count):
+            starts.append(cur)
+            cur += fat_secs + self.logical_gap
+        if not starts:
+            raise AllocationError("extended card needs at least one logical")
+        self.logical_starts = starts
+        self.fat_index = min(self.fat_index, len(starts) - 1)
+        ext_end = cur + self.extended_slack
+        if ext_end > self.card_sectors:
+            raise AllocationError(
+                f"extended partition needs {ext_end} sectors but card has "
+                f"{self.card_sectors}",
+            )
+        self._ext_end = ext_end
+        self.fat_start_lba = starts[self.fat_index]
+
+    # -- image assembly ------------------------------------------------
+    def build(self) -> bytes:
+        self._compute_layout()
+        if self.scheme == "primary":
+            if self.extra_primary_lba is not None:
+                extra_slot = self._extra_primary_slot
+                fat_slot = 1 - extra_slot
+                self._write_primary_entry(
+                    extra_slot, self.extra_primary_type,
+                    self.extra_primary_lba, self.extra_primary_sectors,
+                )
+                self._write_primary_entry(
+                    fat_slot, 0x06, self.fat_start_lba, self.fat_total,
+                )
+            else:
+                self._write_primary_entry(
+                    0, 0x06, self.fat_start_lba, self.fat_total,
+                )
+        else:
+            self._write_primary_entry(
+                0, 0x0F, self.extended_start_lba,
+                self._ext_end - self.extended_start_lba,
+            )
+            if self.extra_primary_type is not None:
+                pass
+            self._write_ebr_chain()
+        self._install_fat16(self.fat_start_lba)
+        return bytes(self.image)
+
+    def _write_primary_entry(self, slot: int, ptype: int, start: int,
+                             sectors: int) -> None:
+        off = G.MBR_PART_TABLE_OFF + slot * G.MBR_PART_ENTRY_SIZE
+        boot = (G.PART_STATUS_BOOTABLE
+                if self.bootable_index == slot else G.PART_STATUS_INACTIVE)
+        self.image[off] = boot
+        self.image[off + 4] = ptype
+        struct.pack_into("<I", self.image, off + 8, start)
+        struct.pack_into("<I", self.image, off + 12, sectors)
+
+    def _write_ebr_chain(self) -> None:
+        assert self.extended_start_lba is not None
+        ext_start = self.extended_start_lba
+        fat_secs = self._fat16_sectors()
+        for i, start in enumerate(self.logical_starts):
+            ebr_lba = start - self.logical_gap
+            if ebr_lba < ext_start:
+                raise AllocationError("EBR would precede the extended start")
+            ptype = 0x06 if i == self.fat_index else 0x83
+            self._write_ebr_entry(ebr_lba, 0, ptype, start - ebr_lba, fat_secs)
+            if i + 1 < len(self.logical_starts):
+                nxt_ebr = self.logical_starts[i + 1] - self.logical_gap
+                self._write_ebr_entry(
+                    ebr_lba, 1, 0x0F, nxt_ebr - ext_start,
+                    self.card_sectors - nxt_ebr,
+                )
+
+    def _write_ebr_entry(self, lba: int, slot: int, ptype: int,
+                         relative: int, sectors: int) -> None:
+        base = lba * self.bps
+        off = base + G.MBR_PART_TABLE_OFF + slot * G.MBR_PART_ENTRY_SIZE
+        self.image[off + 4] = ptype
+        struct.pack_into("<I", self.image, off + 8, relative)
+        struct.pack_into("<I", self.image, off + 12, sectors)
+
+    def _install_fat16(self, start_lba: int) -> None:
+        fat_bytes = self.fat_builder.build()
+        start = start_lba * self.bps
+        self.image[start:start + len(fat_bytes)] = fat_bytes
+        # boot signatures on MBR/EBRs are already there; ensure every used
+        # partition-table sector carries 0xAA55
+        sectors = {0}
+        if self.scheme != "primary":
+            sectors.add(self.extended_start_lba)
+            for i, s in enumerate(self.logical_starts):
+                sectors.add(s - self.logical_gap)
+        for lba in sectors:
+            struct.pack_into(
+                "<H", self.image, lba * self.bps + G.MBR_SIGNATURE_OFF, 0xAA55,
+            )

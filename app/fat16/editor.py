@@ -41,21 +41,48 @@ from .geometry import (
     FIRST_DATA_CLUSTER,
     LAST_ENTRY_ORD,
 )
+from .io_util import Window
 from .parser import Entry, ParsedImage, parse_image
 
 COPY_CHUNK = 64 * 1024
 
 
 class FatEditor:
-    """Mutable view of a validated FAT16 image stored at ``path``."""
+    """Mutable view of a validated FAT16 image stored at ``path``.
 
-    def __init__(self, path: str, parsed: ParsedImage):
+    ``base`` is the byte offset of the FAT16 volume inside ``path``: zero for a
+    bare disk, the partition offset for a whole-card image. Every parser offset
+    is volume relative, so all patching happens through a :class:`Window` and
+    can never touch the MBR, other partitions or untouched gaps.
+
+    ``validator`` re-parses the committed file. It defaults to bare FAT16
+    validation; card-backed editors pass the whole-card validator instead so a
+    commit only publishes a fully valid card.
+    """
+
+    def __init__(self, path: str, parsed: ParsedImage, base: int = 0,
+                 validator=None):
         self.path = path
         self.parsed = parsed
         self.geo: G.Geometry = parsed.geo
         self.fat: list[int] = parsed.fat
+        self.base = base
+        self.validator = validator or self._default_validator
         self.tmp_path: Optional[str] = None
+        self.raw: Optional[BinaryIO] = None
         self.f: Optional[BinaryIO] = None
+
+    @staticmethod
+    def _default_validator(path: str) -> ParsedImage:
+        with open(path, "rb") as check:
+            size = os.fstat(check.fileno()).st_size
+            return parse_image(check, size)
+
+    def volume_offset(self) -> int:
+        return self.base
+
+    def volume_size(self) -> int:
+        return self.geo.image_size
 
     # ------------------------------------------------------------------
     # Transaction lifecycle
@@ -69,28 +96,33 @@ class FatEditor:
         os.close(fd)
         with open(self.path, "rb") as src, open(self.tmp_path, "r+b") as dst:
             shutil.copyfileobj(src, dst, COPY_CHUNK)
-        self.f = open(self.tmp_path, "r+b")
+        self.raw = open(self.tmp_path, "r+b")
+        self.f = Window(self.raw, self.base) if self.base else self.raw
 
     def commit(self) -> None:
         assert self.f is not None and self.tmp_path is not None
         self.flush_fats()
         self.f.flush()
         os.fsync(self.f.fileno())
-        self.f.close()
-        self.f = None
+        self._close_files()
         os.replace(self.tmp_path, self.path)
         self.tmp_path = None
         # Re-parse from the committed image so all derived state is coherent.
-        with open(self.path, "rb") as check:
-            size = os.fstat(check.fileno()).st_size
-            self.parsed = parse_image(check, size)
+        self.parsed = self.validator(self.path)
         self.fat = self.parsed.fat
         self.geo = self.parsed.geo
+        self.base = getattr(self.parsed, "base_offset", self.base)
+
+    def _close_files(self) -> None:
+        if self.f is not None and self.f is not self.raw:
+            self.f.close()
+        elif self.raw is not None:
+            self.raw.close()
+        self.f = None
+        self.raw = None
 
     def rollback(self) -> None:
-        if self.f is not None:
-            self.f.close()
-            self.f = None
+        self._close_files()
         if self.tmp_path is not None:
             try:
                 os.unlink(self.tmp_path)

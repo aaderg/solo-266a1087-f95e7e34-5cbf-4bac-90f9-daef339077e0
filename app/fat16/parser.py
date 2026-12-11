@@ -103,6 +103,10 @@ class ParsedImage:
     volume_label: Optional[Entry]
     # chain head cluster -> ordered list of clusters, cached
     chains: dict[int, list[int]]
+    # byte offset of this FAT16 volume inside its container file (0 for bare)
+    base_offset: int = 0
+    # whole-card layout when this volume came from an MBR image, else None
+    card: object = None
 
     # -- FAT helpers ------------------------------------------------------
     def chain_of(self, head: int) -> list[int]:

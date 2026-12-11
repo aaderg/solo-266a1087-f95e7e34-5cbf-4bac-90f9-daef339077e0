@@ -144,6 +144,275 @@
     "valid": false,
     "validation": "rejected"
   },
+  "bad-card-01-mbr-signature.img": {
+    "error": {
+      "detail": "missing 0xAA55 boot sector signature",
+      "error": "invalid_signature",
+      "offset": 510
+    },
+    "sha256": "c289a34373de21a97db16d75227955d18705c5087101d38f801d768792a40873",
+    "size": 33554432,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-02-boot-marker.img": {
+    "error": {
+      "detail": "invalid x86 jump instruction in boot sector",
+      "error": "invalid_signature",
+      "offset": 1048576
+    },
+    "sha256": "500c9eb0745df5a713044f279972b1943cc06fbece1039fc28ca0f87300859bd",
+    "size": 33554432,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-03-ebr-loop.img": {
+    "error": {
+      "detail": "EBR at LBA 2048 link has zero relative offset (loop)",
+      "error": "invalid_ebr_chain",
+      "offset": 1049046
+    },
+    "sha256": "5db7f5cf6ccb7e6a4c2fbee3818f20e2eac5980fdc9c440037e6653651e0b2fe",
+    "size": 67108864,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-04-ebr-bounds.img": {
+    "error": {
+      "detail": "logical partition 4 at LBA 4096 ends outside the extended partition (end 24576)",
+      "error": "invalid_ebr_chain",
+      "offset": 1049034
+    },
+    "sha256": "8e7efae4259c05eff3edc097da047ba3c7a1b13a3ca56c18064ef58022d6811d",
+    "size": 67108864,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-05-ebr-stray.img": {
+    "error": {
+      "detail": "EBR at LBA 2048 has a non-empty third/fourth partition entry",
+      "error": "invalid_ebr_chain",
+      "offset": 1049054
+    },
+    "sha256": "4d50a634ea2b7672c7a99671c1a114c8806f80891bc5338414c7e4a1c077009f",
+    "size": 67108864,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-06-overlap.img": {
+    "error": {
+      "detail": "primary partitions 0 and 1 overlap (2048..18432 vs 17920..26112)",
+      "error": "partition_overlap",
+      "offset": 462
+    },
+    "sha256": "0e3d16b7c9a4367b7208f5509a631c94145b513f8c4a6263a1f95262ba605a9b",
+    "size": 50331648,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-07-truncated-part.img": {
+    "error": {
+      "detail": "partition 0 ends at LBA 133120 beyond the card (65536 sectors)",
+      "error": "partition_overlap",
+      "offset": 458
+    },
+    "sha256": "8b71db0f108cebf311716c2e6165b81668b5d197bd26dee2f25c8ab7c223807f",
+    "size": 33554432,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-08-two-fat16.img": {
+    "error": {
+      "detail": "card carries 2 FAT16 volumes; exactly one is supported",
+      "error": "multiple_fat16_partitions",
+      "offset": 462
+    },
+    "sha256": "3929eca29293ee19d2ebc8e7aa5e93ebb568dda15a18204a1717f85b3e83cf97",
+    "size": 50331648,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-09-nested-disk.img": {
+    "error": {
+      "detail": "partition 1 (type 0x83) contains a nested partition table at byte 10485760; embedded disks are not supported",
+      "error": "nested_disk",
+      "offset": 10486206
+    },
+    "sha256": "6666b1a77decaf4ad285fb6a21d28a57a26d3e949a1a7fb45c7e5d409d2e68bf",
+    "size": 50331648,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-10-no-fat16.img": {
+    "error": {
+      "detail": "no FAT16 partition (type 0x04/0x06/0x0E) found on the card",
+      "error": "no_fat16_partition",
+      "offset": 446
+    },
+    "sha256": "4907ea11e3ab09a2f249b8a5315e62da65137bec08a929e5a7c4d07d8fe7d909",
+    "size": 33554432,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-card-11-embedded-fat16.img": {
+    "error": {
+      "detail": "card carries 2 FAT16 volumes; exactly one is supported",
+      "error": "multiple_fat16_partitions",
+      "offset": 462
+    },
+    "sha256": "388c920d9ee4d5ea53c37dba56ea6238174170921a61e92722938928cc9bbc16",
+    "size": 50331648,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "valid-card-extended.img": {
+    "card": {
+      "bytes_per_sector": 512,
+      "extended_start_lba": 2048,
+      "fat16_offset": 11534336,
+      "fat16_sectors": 16384,
+      "fat16_start_lba": 22528,
+      "partition_count": 3,
+      "partitions": [
+        {
+          "fat16": false,
+          "index": 4,
+          "logical": true,
+          "sectors": 16384,
+          "start_lba": 4096,
+          "type": "0x83"
+        },
+        {
+          "fat16": true,
+          "index": 5,
+          "logical": true,
+          "sectors": 16384,
+          "start_lba": 22528,
+          "type": "0x06"
+        }
+      ],
+      "scheme": "extended"
+    },
+    "sha256": "240970c038099a0a8c84e5a7050271f6c1602d665bc5d31f9ff4a2bfdd82e373",
+    "size": 83886080,
+    "stats": {
+      "bad_clusters": 0,
+      "bytes_per_cluster": 1024,
+      "free_clusters": 8131,
+      "largest_contiguous_free": 8131,
+      "total_clusters": 8143,
+      "used_clusters": 12
+    },
+    "valid": true,
+    "validation": "accepted"
+  },
+  "valid-card-gap.img": {
+    "card": {
+      "bytes_per_sector": 512,
+      "extended_start_lba": null,
+      "fat16_offset": 2097152,
+      "fat16_sectors": 16384,
+      "fat16_start_lba": 4096,
+      "partition_count": 2,
+      "partitions": [
+        {
+          "fat16": true,
+          "index": 0,
+          "logical": false,
+          "sectors": 16384,
+          "start_lba": 4096,
+          "type": "0x06"
+        },
+        {
+          "fat16": false,
+          "index": 1,
+          "logical": false,
+          "sectors": 8192,
+          "start_lba": 24576,
+          "type": "0x83"
+        }
+      ],
+      "scheme": "primary"
+    },
+    "sha256": "90384c96b828b448ce33c0bade02a0bbb04871903c131ab60bae4a0cc71d3c5e",
+    "size": 50331648,
+    "stats": {
+      "bad_clusters": 0,
+      "bytes_per_cluster": 1024,
+      "free_clusters": 8131,
+      "largest_contiguous_free": 8131,
+      "total_clusters": 8143,
+      "used_clusters": 12
+    },
+    "valid": true,
+    "validation": "accepted"
+  },
+  "valid-card-primary.img": {
+    "card": {
+      "bytes_per_sector": 512,
+      "extended_start_lba": null,
+      "fat16_offset": 1048576,
+      "fat16_sectors": 16384,
+      "fat16_start_lba": 2048,
+      "partition_count": 1,
+      "partitions": [
+        {
+          "fat16": true,
+          "index": 0,
+          "logical": false,
+          "sectors": 16384,
+          "start_lba": 2048,
+          "type": "0x06"
+        }
+      ],
+      "scheme": "primary"
+    },
+    "sha256": "747300cc3f9921fadc3d4d7c4a880b8fd6ade61991bdedd8594327c698561e49",
+    "size": 67108864,
+    "stats": {
+      "bad_clusters": 0,
+      "bytes_per_cluster": 1024,
+      "free_clusters": 8131,
+      "largest_contiguous_free": 8131,
+      "total_clusters": 8143,
+      "used_clusters": 12
+    },
+    "valid": true,
+    "validation": "accepted"
+  },
+  "valid-card-small.img": {
+    "card": {
+      "bytes_per_sector": 512,
+      "extended_start_lba": null,
+      "fat16_offset": 1048576,
+      "fat16_sectors": 24576,
+      "fat16_start_lba": 2048,
+      "partition_count": 1,
+      "partitions": [
+        {
+          "fat16": true,
+          "index": 0,
+          "logical": false,
+          "sectors": 24576,
+          "start_lba": 2048,
+          "type": "0x06"
+        }
+      ],
+      "scheme": "primary"
+    },
+    "sha256": "6ab1f439bada14e66fd22a5225b9ee8c4d646d860959f0bb52655ae8d265504d",
+    "size": 33554432,
+    "stats": {
+      "bad_clusters": 0,
+      "bytes_per_cluster": 1024,
+      "free_clusters": 12211,
+      "largest_contiguous_free": 12211,
+      "total_clusters": 12223,
+      "used_clusters": 12
+    },
+    "valid": true,
+    "validation": "accepted"
+  },
   "valid-fragmented.img": {
     "sha256": "c06bd66c5ec03e34f6a4bdc315965ad62275128a9fc3ad7b5a0acdc9b2609f05",
     "size": 8388608,

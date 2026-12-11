@@ -13,7 +13,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.fat16.builder import ImageBuilder
+from app.fat16.builder import CardBuilder, ImageBuilder
 from app.fat16.editor import FatEditor
 from app.fat16.errors import (
     AllocationError,
@@ -281,6 +281,195 @@ def _reader(data: bytes):
     return read
 
 
+class ResizeTests(unittest.TestCase):
+    """FAT16 volume grow/shrink for bare disks and whole cards."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "disk.img")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _bare(self) -> tuple[bytes, ImageBuilder]:
+        b = ImageBuilder(16384, BPS, SPC)
+        b.add_file(b"KEEP    BIN", payload("keep", b.bpc * 4 + 17))
+        b.add_file(b"A       TXT", b"hello" * 20)
+        # put one file in the very last cluster of the volume
+        last = b.max_cluster
+        b.set_fat(last, FAT_EOC)
+        b._write_chain_data([last], payload("tail", b.bpc))
+        b.root_listing.append({
+            "name": b"TAIL    BIN", "attr": 0x20, "head": last,
+            "size": b.bpc,
+        })
+        return b.build(), b
+
+    def _parse(self, data: bytes):
+        from app.fat16.store import parse_container_file
+        return parse_container_file(io.BytesIO(data), len(data))
+
+    def _hashes(self, parsed) -> dict[str, str]:
+        from app.fat16.editor import FatEditor
+        ed = FatEditor(self.path, parsed, base=parsed.base_offset)
+        ed.raw = open(self.path, "rb")
+        from app.fat16.io_util import Window
+        ed.f = Window(ed.raw, parsed.base_offset) if parsed.base_offset else ed.raw
+        try:
+            out = {}
+            for entry in parsed.all_entries:
+                if entry.is_dir:
+                    continue
+                h = hashlib.sha256()
+                for chunk in ed.read_file_chunks(entry):
+                    h.update(chunk)
+                out[entry.name] = h.hexdigest()
+            return out
+        finally:
+            ed.raw.close()
+
+    def test_grow_bare_disk_and_content_intact(self):
+        from app.fat16.resize import resize_disk
+        image, b = self._bare()
+        with open(self.path, "wb") as f:
+            f.write(image)
+        parsed = self._parse(image)
+        before = self._hashes(parsed)
+        result = resize_disk(self.path, parsed, 24576)
+        self.assertEqual(result["after"]["total_sectors"], 24576)
+        self.assertEqual(os.path.getsize(self.path), 24576 * 512)
+        with open(self.path, "rb") as f:
+            grown = self._parse(f.read())
+        self.assertEqual(grown.geo.total_sectors, 24576)
+        self.assertEqual(self._hashes(grown), before)
+        self.assertEqual(grown.resolve(["TAIL.BIN"]).first_cluster,
+                         parsed.resolve(["TAIL.BIN"]).first_cluster)
+
+    def test_shrink_migrates_clusters_beyond_new_limit(self):
+        from app.fat16.resize import resize_disk
+        image, b = self._bare()
+        with open(self.path, "wb") as f:
+            f.write(image)
+        parsed = self._parse(image)
+        before = self._hashes(parsed)
+        tail = parsed.resolve(["TAIL.BIN"]).first_cluster
+        self.assertGreater(tail, parsed.geo.max_cluster - 4)
+        target = parsed.geo.data_start_sector + 4096 * SPC + 8
+        result = resize_disk(self.path, parsed, target)
+        self.assertGreater(result["volume"]["clusters_migrated"], 0)
+        with open(self.path, "rb") as f:
+            shrunk = self._parse(f.read())
+        self.assertEqual(shrunk.geo.total_sectors, target)
+        self.assertEqual(shrunk.resolve(["TAIL.BIN"]).first_cluster,
+                         tail if tail <= shrunk.geo.max_cluster else
+                         shrunk.resolve(["TAIL.BIN"]).first_cluster)
+        self.assertLessEqual(
+            shrunk.resolve(["TAIL.BIN"]).first_cluster, shrunk.geo.max_cluster,
+        )
+        self.assertEqual(self._hashes(shrunk), before)
+
+    def test_shrink_without_space_rejected_and_untouched(self):
+        from app.fat16.resize import resize_disk
+        b = ImageBuilder(16384, BPS, SPC)
+        size = 8000 * b.bpc
+        data = payload("fill", size)
+        b.add_file(b"FILL    BIN", data)
+        image = b.build()
+        with open(self.path, "wb") as f:
+            f.write(image)
+        parsed = self._parse(image)
+        before = open(self.path, "rb").read()
+        with self.assertRaises(FatError) as ctx:
+            resize_disk(self.path, parsed, 4096 * SPC + 64)
+        self.assertEqual(ctx.exception.code, "invalid_resize")
+        self.assertEqual(open(self.path, "rb").read(), before)
+
+    def test_resize_below_fat16_minimum_rejected(self):
+        from app.fat16.resize import resize_disk
+        image, b = self._bare()
+        with open(self.path, "wb") as f:
+            f.write(image)
+        parsed = self._parse(image)
+        before = open(self.path, "rb").read()
+        with self.assertRaises(FatError) as ctx:
+            resize_disk(self.path, parsed, 4096)
+        self.assertEqual(ctx.exception.code, "invalid_resize")
+        self.assertEqual(open(self.path, "rb").read(), before)
+
+    def test_card_grow_shrink_tracks_last_partition(self):
+        from app.fat16.resize import resize_disk
+        card = CardBuilder(65536)
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x" * 9))
+        image = card.build()
+        with open(self.path, "wb") as f:
+            f.write(image)
+        parsed = self._parse(image)
+        start = parsed.geo.total_sectors
+        card_before = parsed.card.size_bytes
+        info = resize_disk(self.path, parsed, start + 4096)
+        parsed = self._parse(open(self.path, "rb").read())
+        self.assertEqual(parsed.geo.total_sectors, start + 4096)
+        self.assertEqual(parsed.card.fat_partition.sectors, start + 4096)
+        # a grow appends to the card tail, it never shrinks the card file
+        self.assertEqual(
+            parsed.card.size_bytes,
+            max(card_before, parsed.card.fat_partition.absolute_end() * 512),
+        )
+        resize_disk(self.path, parsed, start)
+        parsed = self._parse(open(self.path, "rb").read())
+        self.assertEqual(parsed.card.fat_partition.sectors, start)
+        # the last partition dictates the card tail on shrink
+        self.assertEqual(parsed.card.size_bytes,
+                         parsed.card.fat_partition.absolute_end() * 512)
+
+    def test_extended_last_logical_resize_updates_outer_entry(self):
+        from app.fat16.resize import resize_disk
+        card = CardBuilder(
+            131072, mbr_scheme="extended", ebr_logical_count=2, fat_index=1,
+            extended_slack_sectors=4096,
+        )
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x" * 9))
+        image = card.build()
+        with open(self.path, "wb") as f:
+            f.write(image)
+        parsed = self._parse(image)
+        sectors = parsed.geo.total_sectors
+        ext_before = parsed.card.extended.sectors
+        # growth that fits in the extended slack leaves the outer entry alone
+        resize_disk(self.path, parsed, sectors + 1024)
+        parsed = self._parse(open(self.path, "rb").read())
+        self.assertLessEqual(
+            parsed.card.fat_partition.absolute_end(),
+            parsed.card.extended.absolute_end(),
+        )
+        # growth past the extended end stretches the outer MBR entry
+        resize_disk(self.path, parsed, sectors + 8192)
+        parsed = self._parse(open(self.path, "rb").read())
+        self.assertEqual(parsed.card.fat_partition.sectors, sectors + 8192)
+        self.assertGreater(parsed.card.extended.sectors, ext_before)
+        self.assertEqual(
+            parsed.card.extended.absolute_end(),
+            parsed.card.fat_partition.absolute_end(),
+        )
+
+    def test_card_resize_into_next_partition_rejected(self):
+        from app.fat16.resize import resize_disk
+        card = CardBuilder(
+            98304, extra_primary_type=0x83, extra_primary_sectors=8192,
+            extra_primary_first_lba=4096 + 16384,
+        )
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        image = card.build()
+        with open(self.path, "wb") as f:
+            f.write(image)
+        parsed = self._parse(image)
+        before = open(self.path, "rb").read()
+        with self.assertRaises(FatError) as ctx:
+            resize_disk(self.path, parsed, parsed.geo.total_sectors + 4096)
+        self.assertEqual(ctx.exception.code, "invalid_resize")
+        self.assertEqual(open(self.path, "rb").read(), before)
+
+
 class NamingTests(unittest.TestCase):
     def test_case_folding_and_legal_chars(self):
         from app.fat16.geometry import decode_name, encode_name
@@ -513,6 +702,197 @@ class EditorTests(unittest.TestCase, FragmentedDiskMixin):
         # compaction on this disk moves dozens of clusters using fixed-size
         # buffers; extra retained memory must stay well under one image size
         self.assertLess(peak_after - peak_small, 2 * 1024 * 1024)
+
+
+class CardTests(unittest.TestCase, FragmentedDiskMixin):
+    """Whole-card (MBR/EBR) import, validation and FAT16 volume resolution."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "card.img")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _card(self, **kwargs) -> tuple[bytes, object]:
+        card = CardBuilder(65536, **kwargs)
+        card.add_fat_content(lambda b: b.add_file(
+            b"A       TXT", payload("card", b.bpc + 3),
+        ))
+        return card.build(), card
+
+    def _parse(self, data: bytes):
+        from app.fat16.store import parse_container_file
+        return parse_container_file(io.BytesIO(data), len(data))
+
+    def test_primary_card_parsed_and_stats(self):
+        image, card = self._card()
+        parsed = self._parse(image)
+        self.assertIsNotNone(parsed.card)
+        self.assertEqual(parsed.base_offset, card.fat_start_lba * 512)
+        self.assertEqual(parsed.card.fat_partition.ptype, 0x06)
+        self.assertEqual(parsed.resolve(["A.TXT"]).file_size,
+                         parsed.geo.bytes_per_cluster + 3)
+        self.assertEqual(
+            parsed.stats()["total_clusters"], parsed.geo.total_clusters,
+        )
+
+    def test_extended_card_walks_ebr_chain(self):
+        card = CardBuilder(
+            131072, mbr_scheme="extended", ebr_logical_count=2, fat_index=1,
+        )
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        parsed = self._parse(card.build())
+        self.assertEqual(parsed.card.scheme, "extended")
+        self.assertEqual(len(parsed.card.logical), 2)
+        self.assertEqual(parsed.card.fat_partition.index, 5)
+        self.assertGreaterEqual(len(parsed.card.ebrs), 2)
+
+    def test_ebr_loop_rejected(self):
+        import struct as _s
+        card = CardBuilder(
+            131072, mbr_scheme="extended", ebr_logical_count=2,
+        )
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        image = bytearray(card.build())
+        first = card.extended_start_lba
+        _s.pack_into("<I", image, first * 512 + 446 + 16 + 8, 0)
+        with self.assertRaises(FatError) as ctx:
+            self._parse(bytes(image))
+        self.assertEqual(ctx.exception.code, "invalid_ebr_chain")
+
+    def test_ebr_entry_beyond_card_rejected(self):
+        import struct as _s
+        card = CardBuilder(
+            131072, mbr_scheme="extended", ebr_logical_count=1,
+        )
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        image = bytearray(card.build())
+        off = card.extended_start_lba * 512 + 446
+        _s.pack_into("<I", image, off + 12, 10 * card.fat_total)
+        with self.assertRaises(FatError) as ctx:
+            self._parse(bytes(image))
+        self.assertEqual(ctx.exception.code, "invalid_ebr_chain")
+
+    def test_primary_overlap_rejected(self):
+        import struct as _s
+        card = CardBuilder(
+            98304, extra_primary_type=0x83, extra_primary_sectors=8192,
+            extra_primary_first_lba=4096 + 16384,
+        )
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        image = bytearray(card.build())
+        # move entry 1 (the raw one) back so it overlaps entry 0
+        _s.pack_into("<I", image, 446 + 16 + 8, 2048 + 16384 - 512)
+        with self.assertRaises(FatError) as ctx:
+            self._parse(bytes(image))
+        self.assertEqual(ctx.exception.code, "partition_overlap")
+
+    def test_primary_inside_extended_rejected(self):
+        import struct as _s
+        card = CardBuilder(
+            131072, mbr_scheme="extended", ebr_logical_count=1,
+        )
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        image = bytearray(card.build())
+        off = 446 + 16
+        image[off + 4] = 0x83
+        _s.pack_into("<I", image, off + 8, card.extended_start_lba + 1024)
+        _s.pack_into("<I", image, off + 12, 2048)
+        with self.assertRaises(FatError) as ctx:
+            self._parse(bytes(image))
+        self.assertEqual(ctx.exception.code, "partition_overlap")
+
+    def test_partition_past_end_rejected(self):
+        import struct as _s
+        card = CardBuilder(65536)
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        image = bytearray(card.build())
+        _s.pack_into("<I", image, 446 + 12, 16384 * 8)
+        with self.assertRaises(FatError) as ctx:
+            self._parse(bytes(image))
+        self.assertEqual(ctx.exception.code, "partition_overlap")
+        self.assertIsNotNone(ctx.exception.offset)
+
+    def test_two_fat16_partitions_rejected(self):
+        card = CardBuilder(
+            98304, extra_primary_type=0x06,
+            extra_primary_sectors=16384,
+            extra_primary_first_lba=4096 + 16384 + 2048,
+        )
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        with self.assertRaises(FatError) as ctx:
+            self._parse(card.build())
+        self.assertEqual(ctx.exception.code, "multiple_fat16_partitions")
+        self.assertIsNotNone(ctx.exception.offset)
+
+    def test_bad_boot_marker_reports_card_offset(self):
+        card = CardBuilder(65536)
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        image = bytearray(card.build())
+        image[card.fat_start_lba * 512] = 0x00
+        with self.assertRaises(FatError) as ctx:
+            self._parse(bytes(image))
+        self.assertEqual(ctx.exception.code, "invalid_signature")
+        self.assertEqual(
+            ctx.exception.offset, card.fat_start_lba * 512,
+        )
+
+    def test_volume_larger_than_partition_rejected(self):
+        import struct as _s
+        image, card = self._card()
+        image = bytearray(image)
+        # shrink the partition entry below the FAT16 volume's claimed size
+        slot = next(
+            i for i in range(4)
+            if image[446 + i * 16 + 4] == 0x06
+        )
+        _s.pack_into("<I", image, 446 + slot * 16 + 12, 16384 - 1000)
+        with self.assertRaises(FatError) as ctx:
+            self._parse(bytes(image))
+        self.assertEqual(ctx.exception.code, "truncated_image")
+        self.assertIsNotNone(ctx.exception.offset)
+
+    def test_bare_disk_still_parses_without_card(self):
+        _, image = self.make_fragmented()
+        parsed = self._parse(image)
+        self.assertIsNone(parsed.card)
+        self.assertEqual(parsed.base_offset, 0)
+
+    def test_card_editor_touches_only_volume(self):
+        from app.fat16.editor import FatEditor
+        image, card = self._card()
+        with open(self.path, "wb") as f:
+            f.write(image)
+        parsed = self._parse(image)
+        before_head = image[:parsed.base_offset]
+        before_tail = image[parsed.base_offset + parsed.geo.image_size:]
+        ed = FatEditor(self.path, parsed, base=parsed.base_offset,
+                       validator=lambda p: self._parse(open(p, "rb").read()))
+        with ed:
+            ed.create_directory(["D"])
+        after = open(self.path, "rb").read()
+        self.assertEqual(after[:parsed.base_offset], before_head)
+        self.assertEqual(
+            after[parsed.base_offset + parsed.geo.image_size:], before_tail,
+        )
+        self._parse(after)
+
+    def test_card_with_mbr_plus_bad_volume_rejected_with_cluster(self):
+        card = CardBuilder(65536)
+        card.add_fat_content(lambda b: b.add_file(b"A       TXT", b"x"))
+        image = bytearray(card.build())
+        inner = parse_image(io.BytesIO(bytes(image[card.fat_start_lba * 512:])),
+                            16384 * 512)
+        # turn the FAT chain of A.TXT into a loop
+        head = inner.resolve(["A.TXT"]).first_cluster
+        fat_off = (card.fat_start_lba + inner.geo.fat_start_sector) * 512
+        struct_pack(image, fat_off + head * 2, head)
+        struct_pack(image, fat_off + inner.geo.fat_byte_size + head * 2, head)
+        with self.assertRaises(FatError) as ctx:
+            self._parse(bytes(image))
+        self.assertEqual(ctx.exception.code, "bad_cluster_chain")
+        self.assertEqual(ctx.exception.cluster, head)
 
 
 if __name__ == "__main__":

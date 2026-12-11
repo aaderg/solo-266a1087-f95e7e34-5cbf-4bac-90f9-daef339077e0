@@ -17,7 +17,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.fat16 import geometry as G
-from app.fat16.builder import ImageBuilder
+from app.fat16.builder import CardBuilder, ImageBuilder
+from app.fat16.store import parse_container_file
 from app.fat16.errors import FatError
 from app.fat16.geometry import (
     BOOT_SIGNATURE_OFF,
@@ -332,6 +333,258 @@ def sample_fat12_sized() -> bytes:
     return b.build()
 
 
+# ---------------------------------------------------------------------------
+# Whole-card samples (MBR + optional EBR chain + one FAT16 partition)
+# ---------------------------------------------------------------------------
+def _fat16_body(builder: ImageBuilder) -> bytes:
+    builder.add_file(b"CARD    TXT", _payload("card-readme", builder.bpc + 77))
+    builder.add_file(
+        b"BIG     BIN", _payload("card-big", builder.bpc * 5 + 3),
+    )
+    d = builder.add_directory(b"LOGS       ")
+    builder.add_file(
+        b"NOTE    LOG", _payload("card-note", builder.bpc * 2 + 9),
+        parent_head=d,
+    )
+    # free a filler again so the FAT has genuine holes
+    builder.add_file(b"HOLE    TMP", _payload("card-hole", builder.bpc * 3))
+    item = builder.remove_listing(b"HOLE    TMP")
+    if item is not None:
+        builder.free_chain(item["head"])
+    return builder
+
+
+def build_card_primary() -> bytes:
+    """1 MiB-aligned primary FAT16 partition on a 64 MiB card."""
+    card = CardBuilder(
+        size_sectors=131072,        # 64 MiB
+        fat_total_sectors=TOTAL_SECTORS,
+        bootable_index=0,
+        volume_label="CARDPRIM",
+    )
+    card.add_fat_content(_fat16_body)
+    return card.build()
+
+
+def build_card_extended() -> bytes:
+    """FAT16 as the *second* logical partition behind a non-FAT16 one.
+
+    The first logical partition is a raw data partition (type 0x83) and the
+    second (type 0x06) carries the FAT16 file system, so the importer has to
+    walk the EBR chain and pick the right entry.
+    """
+    card = CardBuilder(
+        size_sectors=163840,        # 80 MiB
+        fat_total_sectors=TOTAL_SECTORS,
+        mbr_scheme="extended",
+        ebr_logical_count=2,
+        fat_index=1,
+        logical_gap_sectors=2048,
+        extended_slack_sectors=8192,
+        bootable_index=-1,
+        volume_label="CARDEXTD",
+    )
+    card.add_fat_content(_fat16_body)
+    # the builder already types the first logical as a raw 0x83 partition
+    return card.build()
+
+
+def build_card_gap() -> bytes:
+    """FAT16 primary after an unused gap, with a non-FAT16 primary after it."""
+    card = CardBuilder(
+        size_sectors=98304,         # 48 MiB
+        fat_total_sectors=TOTAL_SECTORS,
+        mbr_first_lba=4096,         # 2 MiB of untouched gap before partition 1
+        extra_primary_type=0x83,
+        extra_primary_sectors=8192,
+        extra_primary_first_lba=8192 + TOTAL_SECTORS,
+        bootable_index=0,
+        volume_label="CARDGAPS",
+    )
+    card.add_fat_content(_fat16_body)
+    return card.build()
+
+
+def build_card_small() -> bytes:
+    """A card whose FAT16 volume uses 4 sectors/cluster."""
+    card = CardBuilder(
+        size_sectors=65536,
+        fat_total_sectors=24576,       # 12 MiB -> 4079 clusters at 2 sectors
+        fat_sectors_per_cluster=2,
+        volume_label="CARDSMAL",
+    )
+    card.add_fat_content(_fat16_body)
+    return card.build()
+
+
+# ----- malformed whole-card samples ---------------------------------------
+def build_card_bad_mbr_signature() -> bytes:
+    card = CardBuilder(size_sectors=65536, fat_total_sectors=TOTAL_SECTORS)
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    struct.pack_into("<H", image, G.MBR_SIGNATURE_OFF, 0x0000)
+    return bytes(image)
+
+
+def build_card_bad_boot_marker() -> bytes:
+    card = CardBuilder(size_sectors=65536, fat_total_sectors=TOTAL_SECTORS)
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    # corrupt the jump instruction inside the FAT16 boot sector only
+    image[card.fat_start_lba * 512 + 0] = 0x00
+    return bytes(image)
+
+
+def build_card_ebr_loop() -> bytes:
+    card = CardBuilder(
+        size_sectors=131072, fat_total_sectors=TOTAL_SECTORS,
+        mbr_scheme="extended", ebr_logical_count=2,
+    )
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    ext = card.extended_start_lba
+    first_ebr = ext
+    second_ebr = card.logical_starts[1] - card.logical_gap
+    # point the first EBR's link back at itself -> chain never advances
+    struct.pack_into(
+        "<I", image, first_ebr * 512 + G.MBR_PART_TABLE_OFF + 16 + 8, 0,
+    )
+    return bytes(image)
+
+
+def build_card_ebr_out_of_bounds() -> bytes:
+    card = CardBuilder(
+        size_sectors=131072, fat_total_sectors=TOTAL_SECTORS,
+        mbr_scheme="extended", ebr_logical_count=1,
+    )
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    ext = card.extended_start_lba
+    # logical partition length runs past the end of the extended partition
+    struct.pack_into(
+        "<I", image, ext * 512 + G.MBR_PART_TABLE_OFF + 12,
+        10 * TOTAL_SECTORS,
+    )
+    return bytes(image)
+
+
+def build_card_ebr_stray_entry() -> bytes:
+    card = CardBuilder(
+        size_sectors=131072, fat_total_sectors=TOTAL_SECTORS,
+        mbr_scheme="extended", ebr_logical_count=1,
+    )
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    ext = card.extended_start_lba
+    # a third slot in the EBR must never be non-empty
+    off = ext * 512 + G.MBR_PART_TABLE_OFF + 2 * 16
+    image[off + 4] = 0x06
+    struct.pack_into("<I", image, off + 8, 2048)
+    struct.pack_into("<I", image, off + 12, TOTAL_SECTORS)
+    return bytes(image)
+
+
+def build_card_overlap() -> bytes:
+    card = CardBuilder(
+        size_sectors=98304, fat_total_sectors=TOTAL_SECTORS,
+        extra_primary_type=0x83, extra_primary_sectors=8192,
+        extra_primary_first_lba=4096 + TOTAL_SECTORS - 512,
+    )
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    # place the second primary *before* the FAT16 one, overlapping its middle
+    base = G.MBR_PART_TABLE_OFF + 16
+    struct.pack_into("<I", image, base + 8, 2048 + TOTAL_SECTORS - 512)
+    struct.pack_into("<I", image, base + 12, 8192)
+    return bytes(image)
+
+
+def build_card_truncated_partition() -> bytes:
+    card = CardBuilder(size_sectors=65536, fat_total_sectors=TOTAL_SECTORS)
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    off = G.MBR_PART_TABLE_OFF + 12
+    struct.pack_into("<I", image, off, TOTAL_SECTORS * 8)
+    return bytes(image)
+
+
+def build_card_two_fat16() -> bytes:
+    card = CardBuilder(
+        size_sectors=98304, fat_total_sectors=TOTAL_SECTORS,
+        extra_primary_type=0x06, extra_primary_sectors=TOTAL_SECTORS,
+        extra_primary_first_lba=4096 + TOTAL_SECTORS + 2048,
+    )
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    # give the second partition a real FAT16 boot sector so the card carries
+    # two file systems (detected by content, not merely by the type byte)
+    src = card.fat_start_lba * 512
+    dst = card.extra_primary_lba * 512
+    span = min(TOTAL_SECTORS * 512, len(image) - dst)
+    image[dst:dst + span] = image[src:src + span]
+    return bytes(image)
+
+
+def build_card_nested_disk() -> bytes:
+    """A non-FAT16 partition that itself contains a whole disk image."""
+    inner = CardBuilder(
+        size_sectors=4096, fat_total_sectors=24576 + 4096, mbr_first_lba=2048,
+    )
+    inner.add_fat_content(lambda b: b.add_file(b"INNER   TXT", b"x"))
+    nested = inner.build()
+    card = CardBuilder(
+        size_sectors=98304, fat_total_sectors=TOTAL_SECTORS,
+        extra_primary_type=0x83, extra_primary_sectors=len(nested) // 512,
+        extra_primary_first_lba=4096 + TOTAL_SECTORS,
+    )
+    card.add_fat_content(_fat16_body)
+    image = bytearray(card.build())
+    start = card.extra_primary_lba * 512
+    image[start:start + len(nested)] = nested
+    return bytes(image)
+
+
+def build_card_nested_boot_sector() -> bytes:
+    """A non-FAT16 partition whose first sector is a *second* FAT16 boot."""
+    card = CardBuilder(
+        size_sectors=98304, fat_total_sectors=TOTAL_SECTORS,
+        extra_primary_type=0x83, extra_primary_sectors=4096,
+        extra_primary_first_lba=8192 + TOTAL_SECTORS,
+    )
+    card.add_fat_content(_fat16_body)
+    inner = ImageBuilder(TOTAL_SECTORS, 512, 2)
+    inner.add_file(b"INNER   TXT", _payload("inner", 100))
+    nested = inner.build()
+    image = bytearray(card.build())
+    start = card.extra_primary_lba * 512
+    image[start:start + len(nested)] = nested
+    return bytes(image)
+
+
+def _fat16_slot(image: bytes) -> int:
+    for slot in range(4):
+        off = G.MBR_PART_TABLE_OFF + slot * 16
+        if image[off + 4] in G.PART_TYPE_FAT16:
+            return slot
+    raise AssertionError("no FAT16 entry in built card")
+
+
+def build_card_no_fat16() -> bytes:
+    card = CardBuilder(
+        size_sectors=65536, fat_total_sectors=TOTAL_SECTORS,
+        extra_primary_type=0x83, extra_primary_sectors=TOTAL_SECTORS,
+        extra_primary_first_lba=4096 + TOTAL_SECTORS + 2048,
+    )
+    image = bytearray(card.build())
+    # keep only the raw 0x83 partition and wipe the FAT16 volume entirely
+    slot = _fat16_slot(bytes(image))
+    base = G.MBR_PART_TABLE_OFF + slot * 16
+    image[base:base + 16] = b"\x00" * 16
+    fat_start = card.fat_start_lba * 512
+    image[fat_start:fat_start + 512] = b"\x00" * 512
+    return bytes(image)
+
+
 SAMPLES = {
     "valid-fragmented.img": build_fragmented_valid,
     "valid-small.img": build_small_valid,
@@ -348,6 +601,21 @@ SAMPLES = {
     "bad-11-length-mismatch.img": sample_length_mismatch,
     "bad-12-bad-marker-referenced.img": sample_bad_marker,
     "bad-13-fat12-sized.img": sample_fat12_sized,
+    "valid-card-primary.img": build_card_primary,
+    "valid-card-extended.img": build_card_extended,
+    "valid-card-gap.img": build_card_gap,
+    "valid-card-small.img": build_card_small,
+    "bad-card-01-mbr-signature.img": build_card_bad_mbr_signature,
+    "bad-card-02-boot-marker.img": build_card_bad_boot_marker,
+    "bad-card-03-ebr-loop.img": build_card_ebr_loop,
+    "bad-card-04-ebr-bounds.img": build_card_ebr_out_of_bounds,
+    "bad-card-05-ebr-stray.img": build_card_ebr_stray_entry,
+    "bad-card-06-overlap.img": build_card_overlap,
+    "bad-card-07-truncated-part.img": build_card_truncated_partition,
+    "bad-card-08-two-fat16.img": build_card_two_fat16,
+    "bad-card-09-nested-disk.img": build_card_nested_disk,
+    "bad-card-10-no-fat16.img": build_card_no_fat16,
+    "bad-card-11-embedded-fat16.img": build_card_nested_boot_sector,
 }
 
 # Every bad sample must fail validation with this expected error code.
@@ -365,6 +633,17 @@ EXPECTED_BAD_CODES = {
     "bad-11-length-mismatch.img": "length_cluster_mismatch",
     "bad-12-bad-marker-referenced.img": "bad_cluster_reference",
     "bad-13-fat12-sized.img": "bad_cluster_chain",
+    "bad-card-01-mbr-signature.img": "invalid_signature",
+    "bad-card-02-boot-marker.img": "invalid_signature",
+    "bad-card-03-ebr-loop.img": "invalid_ebr_chain",
+    "bad-card-04-ebr-bounds.img": "invalid_ebr_chain",
+    "bad-card-05-ebr-stray.img": "invalid_ebr_chain",
+    "bad-card-06-overlap.img": "partition_overlap",
+    "bad-card-07-truncated-part.img": "partition_overlap",
+    "bad-card-08-two-fat16.img": "multiple_fat16_partitions",
+    "bad-card-09-nested-disk.img": "nested_disk",
+    "bad-card-10-no-fat16.img": "no_fat16_partition",
+    "bad-card-11-embedded-fat16.img": "multiple_fat16_partitions",
 }
 
 
@@ -383,9 +662,11 @@ def generate(out_dir: str) -> dict:
             "valid": not name.startswith("bad-"),
         }
         try:
-            parsed = parse_image(BytesIO(data), len(data))
+            parsed = parse_container_file(BytesIO(data), len(data))
             info["validation"] = "accepted"
             info["stats"] = parsed.stats()
+            if getattr(parsed, "card", None) is not None:
+                info["card"] = parsed.card.summary()
         except FatError as exc:
             info["validation"] = "rejected"
             info["error"] = exc.to_dict()

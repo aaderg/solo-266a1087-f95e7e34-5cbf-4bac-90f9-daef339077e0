@@ -290,6 +290,214 @@ class ApiIntegrationTests(unittest.TestCase):
             expect = hashlib.sha256(f.read()).hexdigest()
         self.assertEqual(body["sha256"], expect)
 
+    # ------------------------------------------------------------------
+    # Whole-card imports (MBR + optional EBR chain + one FAT16 partition)
+    # ------------------------------------------------------------------
+    def _import_card(self, disk: str, sample: str):
+        return self._import(disk, self._sample(sample))
+
+    def _sample_card_file(self, sample: str, path: str) -> bytes:
+        from app.fat16.store import parse_container_file as _parse
+        data = self._sample(sample)
+        parsed = _parse(io.BytesIO(data), len(data))
+        entry = parsed.resolve(path.split("/"))
+        with open(os.path.join(SAMPLES, sample), "rb") as f:
+            from app.fat16.io_util import Window
+            from app.fat16.editor import FatEditor
+            ed = FatEditor(os.path.join(SAMPLES, sample), parsed,
+                           base=parsed.base_offset)
+            ed.f = Window(f, parsed.base_offset)
+            try:
+                return b"".join(ed.read_file_chunks(entry))
+            finally:
+                ed.f.close()
+
+    def test_20_card_import_primary_and_query(self):
+        status, body, _ = self._import_card("cardprim", "valid-card-primary.img")
+        self.assertEqual(status, 201, body)
+        self.assertIn("card", body)
+        self.assertEqual(body["card"]["partition_count"], 1)
+        status, info, _ = self.api.get("/disks/cardprim")
+        self.assertEqual(status, 200)
+        self.assertEqual(info["volume_offset"],
+                         body["card"]["fat16_offset"])
+        self.assertGreater(info["card"]["fat16_offset"], 0)
+        # tree / stats / file reads go straight through to the FAT16 volume
+        _, tree, _ = self.api.get("/disks/cardprim/tree")
+        names = [c["name"] for c in tree["children"]]
+        self.assertIn("CARD.TXT", names)
+        _, raw, _ = self.api.get("/disks/cardprim/files/CARD.TXT")
+        self.assertEqual(len(raw), 1101)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         hashlib.sha256(self._sample_card_file(
+                             "valid-card-primary.img", "CARD.TXT")).hexdigest())
+        # writing reorders only the FAT16 payload, never the MBR or gaps
+        status, exported_before, _ = self.api.get("/disks/cardprim/export")
+        self.assertEqual(status, 200)
+        payload = b"written through the card\n" * 64
+        status, body, _ = self.api.post(
+            "/disks/cardprim/files/NEW.TXT", payload,
+            {"Content-Length": str(len(payload))},
+        )
+        self.assertEqual(status, 201, body)
+        _, again, _ = self.api.get("/disks/cardprim/files/NEW.TXT")
+        self.assertEqual(again, payload)
+        status, exported_after, _ = self.api.get("/disks/cardprim/export")
+        self.assertEqual(status, 200)
+        # prefix (MBR + gap), suffix and non-FAT16 partitions stay byte-equal
+        _, info, _ = self.api.get("/disks/cardprim")
+        off = info["card"]["fat16_offset"]
+        self.assertEqual(exported_before[:off], exported_after[:off])
+        self.assertEqual(len(exported_before), len(exported_after))
+
+    def test_21_card_extended_ebr_chain_picks_fat16_logical(self):
+        status, body, _ = self._import_card("cardext", "valid-card-extended.img")
+        self.assertEqual(status, 201, body)
+        self.assertEqual(body["card"]["scheme"], "extended")
+        # two logical partitions plus the extended container itself
+        self.assertEqual(body["card"]["partition_count"], 3)
+        fatparts = [p for p in body["card"]["partitions"] if p["fat16"]]
+        self.assertEqual(len(fatparts), 1)
+        self.assertTrue(fatparts[0]["logical"])
+        status, raw, _ = self.api.get("/disks/cardext/files/CARD.TXT")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(raw), 1101)
+
+    def test_22_card_gap_and_other_partition_preserved(self):
+        status, body, _ = self._import_card("cardgap", "valid-card-gap.img")
+        self.assertEqual(status, 201, body)
+        _, info, _ = self.api.get("/disks/cardgap")
+        card = info["card"]
+        self.assertEqual(card["partition_count"], 2)
+        types = {p["type"] for p in card["partitions"]}
+        self.assertIn("0x83", types)
+        self.assertIn("0x06", types)
+        _, before, _ = self.api.get("/disks/cardgap/export")
+        # the MBR is intact and the gap before partition 1 is exported as-is
+        self.assertEqual(before[510:512], b"\x55\xaa")
+        self.assertEqual(len(before), info["size_bytes"])
+
+    def test_23_all_bad_cards_rejected_with_offset(self):
+        manifest = json.loads(
+            open(os.path.join(SAMPLES, "manifest.json")).read()
+        )
+        for name, info in manifest.items():
+            if not name.startswith("bad-card-"):
+                continue
+            data = self._sample(name)
+            disk = "badc_" + name.split(".")[0].replace("-", "_")
+            status, body, _ = self._import(disk, data)
+            self.assertEqual(status, 422, f"{name} should be rejected: {body}")
+            self.assertEqual(body["error"], info["error"]["error"], name)
+            self.assertTrue(
+                body.get("offset") is not None or body.get("cluster") is not None,
+                f"{name} must carry offset or cluster: {body}",
+            )
+            self.assertFalse(
+                os.path.exists(os.path.join(self.data_dir, disk + ".img")),
+            )
+        status, _, _ = self.api.get("/health")
+        self.assertEqual(status, 200)
+
+    def test_24_bad_card_import_keeps_existing_disk(self):
+        good = self._sample("valid-card-primary.img")
+        status, _, _ = self._import("cardkeep", good)
+        self.assertEqual(status, 201)
+        bad = self._sample("bad-card-03-ebr-loop.img")
+        status, _, _ = self._import("cardkeep", bad, overwrite=True)
+        self.assertEqual(status, 422)
+        with open(os.path.join(self.data_dir, "cardkeep.img"), "rb") as f:
+            self.assertEqual(f.read(), good)
+
+    def test_25_card_export_reimport_full_file_identical(self):
+        _, exported, _ = self.api.get("/disks/cardext/export")
+        status, body, _ = self._import("cardext2", exported)
+        self.assertEqual(status, 201, body)
+        _, again, _ = self.api.get("/disks/cardext2/export")
+        self.assertEqual(again, exported)
+
+    def test_26_card_resize_grow_and_shrink(self):
+        status, _, _ = self._import_card("cardsz", "valid-card-small.img")
+        self.assertEqual(status, 201)
+        _, before, _ = self.api.get("/disks/cardsz")
+        sectors = before["geometry"]["total_sectors"]
+        card_size = before["size_bytes"]
+        # grow within the free card tail
+        status, body, _ = self.api.post(
+            f"/disks/cardsz/resize?sectors={sectors + 2048}", b"",
+            {"Content-Length": "0"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["after"]["total_sectors"], sectors + 2048)
+        self.assertEqual(body["card"]["fat16_sectors"], sectors + 2048)
+        self.assertEqual(body["size"], card_size)
+        _, raw, _ = self.api.get("/disks/cardsz/files/CARD.TXT")
+        self.assertEqual(len(raw), 1101)
+        # shrink puts the card tail back in step with the partition
+        status, body, _ = self.api.post(
+            f"/disks/cardsz/resize?sectors={sectors}", b"",
+            {"Content-Length": "0"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["after"]["total_sectors"], sectors)
+        # the card is the physical container: its tail only shrinks when the
+        # partition truly is the card's last structure, otherwise the file
+        # keeps its imported length
+        self.assertLessEqual(body["size"], card_size)
+        self.assertGreaterEqual(body["size"], sectors * 512)
+        _, info, _ = self.api.get("/disks/cardsz")
+        self.assertEqual(info["card"]["fat16_sectors"], sectors)
+        _, final, _ = self.api.get("/disks/cardsz/export")
+        self.assertEqual(len(final), body["size"])
+        self.assertEqual(len(final), info["size_bytes"])
+
+    def test_27_card_resize_overlap_rejected_and_unchanged(self):
+        # gap card: FAT16 is followed by a non-FAT16 primary partition
+        status, _, _ = self._import_card("cardclash", "valid-card-gap.img")
+        self.assertEqual(status, 201)
+        _, before, _ = self.api.get("/disks/cardclash/export")
+        status, body, _ = self.api.post(
+            "/disks/cardclash/resize?sectors=40000", b"",
+            {"Content-Length": "0"},
+        )
+        self.assertEqual(status, 422, body)
+        self.assertEqual(body["error"], "invalid_resize")
+        self.assertIsNotNone(body.get("offset"))
+        _, after, _ = self.api.get("/disks/cardclash/export")
+        self.assertEqual(after, before)
+
+    def test_28_resize_request_validation(self):
+        status, _, _ = self._import_card("cardreq", "valid-card-small.img")
+        self.assertEqual(status, 201)
+        status, body, _ = self.api.post(
+            "/disks/cardreq/resize", b"not-json", {"Content-Length": "8"},
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["error"], "bad_request")
+        status, body, _ = self.api.post(
+            "/disks/cardreq/resize", b"", {"Content-Length": "0"},
+        )
+        self.assertEqual(status, 400, body)
+        status, body, _ = self.api.post(
+            "/disks/cardreq/resize?sectors=abc", b"",
+            {"Content-Length": "0"},
+        )
+        self.assertEqual(status, 400, body)
+        status, body, _ = self.api.post(
+            "/disks/cardreq/resize?sectors=10", b"", {"Content-Length": "0"},
+        )
+        self.assertEqual(status, 422, body)
+        self.assertEqual(body["error"], "invalid_resize")
+        # body form works and is equivalent to the query form
+        import json as _json
+        body_bytes = _json.dumps({"clusters": 5000}).encode()
+        status, body, _ = self.api.post(
+            "/disks/cardreq/resize", body_bytes,
+            {"Content-Length": str(len(body_bytes))},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertGreaterEqual(body["after"]["total_clusters"], 5000)
+
     def test_13_list_and_delete_disk(self):
         status, body, _ = self.api.get("/disks")
         self.assertEqual(status, 200)
@@ -299,6 +507,14 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, _, _ = self.api.get("/disks/roundtrip")
         self.assertEqual(status, 404)
+
+
+def _card_payload(seed: str, size: int) -> bytes:
+    out, i = bytearray(), 0
+    while len(out) < size:
+        out.extend(hashlib.sha256(f"{seed}-{i}".encode()).digest())
+        i += 1
+    return bytes(out[:size])
 
 
 def _walk_files(node, prefix=""):

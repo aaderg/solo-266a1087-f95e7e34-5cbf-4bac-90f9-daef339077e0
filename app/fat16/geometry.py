@@ -301,3 +301,70 @@ def split_path(path: str) -> list[str]:
     if ".." in components:
         raise NameError("'..' components are not accepted in API paths")
     return components
+
+
+# ---------------------------------------------------------------------------
+# Whole-card (MBR / EBR) layout constants
+# ---------------------------------------------------------------------------
+MBR_SIGNATURE_OFF = 510
+MBR_PART_TABLE_OFF = 446
+MBR_PART_ENTRY_SIZE = 16
+MBR_PART_ENTRY_COUNT = 4
+PART_STATUS_BOOTABLE = 0x80
+PART_STATUS_INACTIVE = 0x00
+PART_TYPE_EXTENDED = (0x05, 0x0F, 0x85)
+PART_TYPE_FAT16 = (0x04, 0x06, 0x0E)
+PART_TYPE_EMPTY = 0x00
+CARD_SECTOR_SIZE = 512
+
+
+def fat_size_sectors(total_sectors: int, sec_per_clus: int, reserved: int,
+                     num_fats: int, root_entries: int,
+                     bytes_per_sec: int) -> int:
+    """Smallest FAT size (whole sectors) that can describe the volume."""
+    root_dir_sectors = (
+        (root_entries * DIR_ENTRY_SIZE + bytes_per_sec - 1) // bytes_per_sec
+    )
+    numerator = total_sectors - reserved - root_dir_sectors
+    denominator = num_fats + (bytes_per_sec // 2) * sec_per_clus
+    return max(1, (numerator + denominator - 1) // denominator)
+
+
+def layout_for_sectors(total_sectors: int, bytes_per_sector: int,
+                       sectors_per_cluster: int, reserved: int,
+                       num_fats: int, root_entries: int,
+                       fat_sectors_override: int | None = None) -> dict:
+    """Derive FAT16 geometry for a volume of ``total_sectors`` sectors.
+
+    ``fat_sectors_override`` keeps an existing FAT region size when it is still
+    large enough, so resizing never has to shift the data region needlessly.
+    """
+    fat_sectors = fat_size_sectors(
+        total_sectors, sectors_per_cluster, reserved, num_fats, root_entries,
+        bytes_per_sector,
+    )
+    if fat_sectors_override is not None:
+        capacity = fat_sectors_override * bytes_per_sector // 2 - FIRST_DATA_CLUSTER
+        data_sectors = (
+            total_sectors - reserved - num_fats * fat_sectors_override
+            - ((root_entries * DIR_ENTRY_SIZE + bytes_per_sector - 1)
+               // bytes_per_sector)
+        )
+        if capacity > 0 and data_sectors // sectors_per_cluster <= capacity:
+            fat_sectors = fat_sectors_override
+    root_sectors = (
+        (root_entries * DIR_ENTRY_SIZE + bytes_per_sector - 1)
+        // bytes_per_sector
+    )
+    data_start = reserved + num_fats * fat_sectors + root_sectors
+    data_sectors = total_sectors - data_start
+    clusters = data_sectors // sectors_per_cluster if sectors_per_cluster else 0
+    return {
+        "total_sectors": total_sectors,
+        "fat_size_sectors": fat_sectors,
+        "root_dir_sectors": root_sectors,
+        "data_start_sector": data_start,
+        "total_clusters": clusters,
+        "max_cluster": FIRST_DATA_CLUSTER + clusters - 1,
+        "image_size": total_sectors * bytes_per_sector,
+    }

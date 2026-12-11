@@ -30,10 +30,21 @@ UTF-8 JSON。文件路径使用 `/` 分隔的纯 8.3 分量（例如 `SUBDIR/INS
 | `bad_directory_entry` | LFN 项、重复名、缺 `.`/`..`、`.`/`..` 错指等 |
 | `length_cluster_mismatch` | 文件大小所需簇数与实际链长不符 |
 | `allocation_failed` | 空闲总量或连续段不足、目录槽满 |
+| `invalid_partition_table` | MBR/EBR 分区表项字段非法（状态字节、零长度等） |
+| `invalid_ebr_chain` | EBR 链成环、不前进、越界、链接类型非法或含多余项 |
+| `partition_overlap` | 分区互相重叠或越过卡尾 |
+| `no_fat16_partition` | 整卡上找不到 0x04/0x06/0x0E 的 FAT16 分区 |
+| `multiple_fat16_partitions` | 整卡存在不止一个 FAT16 卷（含藏在他类分区里的卷） |
+| `nested_disk` | 非 FAT16 分区内部嵌套了整盘 / 分区表 |
+| `invalid_resize` | 调容目标非法：簇数越 FAT16 上下限、缩容空间不足、撞后继分区 |
+| `bad_request` | 调容等请求本身格式非法（400） |
 | `not_found` / `conflict` / `invalid_name` | 路径与 8.3 命名问题 |
 
 坏盘导入时**只写临时文件**，校验失败即删除，已存在的同名盘保持不变，服务继续
 服务后续请求。
+
+对于整卡镜像，`offset` 是**整卡偏移**（含 MBR/EBR/分区前的字节），`cluster` 仍是
+该 FAT16 卷的数据区逻辑簇号。
 
 ---
 
@@ -57,9 +68,26 @@ UTF-8 JSON。文件路径使用 `/` 分隔的纯 8.3 分量（例如 `SUBDIR/INS
     "used_clusters": 46, "bad_clusters": 0,
     "largest_contiguous_free": 850, "bytes_per_cluster": 1024 } }
 ```
+- 同一端点同时接受**整卡镜像**（512 字节扇区 MBR，可选 0x05/0x0F 扩展分区的 EBR
+  逻辑分区链，一个 0x04/0x06/0x0E FAT16 引导区）。此时响应额外带 `card`：
+```json
+{ "name": "card", "size": 67108864, "stats": { "...": "..." },
+  "card": { "scheme": "primary", "bytes_per_sector": 512,
+    "partition_count": 1, "extended_start_lba": null,
+    "fat16_start_lba": 2048, "fat16_sectors": 16384,
+    "fat16_offset": 1048576,
+    "partitions": [ {"index": 0, "type": "0x06", "start_lba": 2048,
+                     "sectors": 16384, "fat16": true, "logical": false} ] } }
+```
+  `partition_count` 计入扩展分区容器本身，`partitions` 只列实际分区项
+  （逻辑分区带 `"logical": true`）。FAT16 卷按引导扇区内容识别，不只看类型字节。
+  MBR 缺 0xAA55、FAT16 引导区缺签名或跳转非法、EBR 链越界/成环/不前进/含多余
+  项、分区重叠或截断、出现多个 FAT16 卷、或非 FAT16 分区里嵌了盘，均 `422`，
+  服务照常存活、原盘不变。
 
 ### GET /disks/{name}
 返回几何（扇区/簇大小、FAT 扇区数、根目录项数、介质描述符等）与簇统计。
+整卡镜像额外带 `volume_offset`（FAT16 卷在文件中的字节偏移）与 `card` 摘要。
 
 ### GET /disks/{name}/stats
 ```json
@@ -81,8 +109,28 @@ UTF-8 JSON。文件路径使用 `/` 分隔的纯 8.3 分量（例如 `SUBDIR/INS
 流式计算整盘摘要：`200 {"name":"frag","size":8388608,"sha256":"…"}`
 
 ### GET /disks/{name}/export
-流式返回完整镜像（`application/octet-stream`）。整个导出期间持有该盘读锁，
-并发导出看到同一盘面；与写操作互斥。
+流式返回完整镜像（`application/octet-stream`）。整卡镜像导出的是整卡（含 MBR、
+非 FAT16 分区、引导码与未动间隙），可直接重新导入且逐字节一致。整个导出期间
+持有该盘读锁，并发导出看到同一盘面；与写操作互斥。
+
+### POST /disks/{name}/resize?sectors=N
+对裸盘或整卡中的唯一 FAT16 卷在线调容，`N` 为 FAT16 卷的新扇区数（也可用
+`clusters=` 或 `size_bytes=`，或 JSON 请求体 `{"sectors": N}`）：
+```json
+{ "before": { "total_clusters": 8143, "...": "...", "total_sectors": 16384 },
+  "after":  { "total_clusters": 12223, "...": "...", "total_sectors": 24576 },
+  "volume": { "offset": 1048576, "total_sectors": 24576,
+              "fat_size_sectors": 32, "clusters_migrated": 0 },
+  "card":   { "...": "整卡摘要（仅整卡镜像）" },
+  "size": 12582912 }
+```
+- 扩缩均须落在 FAT16 合法簇数 `4085..65524` 内；FAT 大小按需重算。
+- **缩容**：先把超出新簇上限的已占簇迁入低区空闲簇（`clusters_migrated`），空间
+  不足或目标低于 FAT16 下限报 `422 invalid_resize`，原盘不变。
+- **整卡**：更新该分区表项扇区数；若它是卡的最后一个结构，卡尾文件长度同步伸缩；
+  若是扩展分区里的最后一个逻辑分区，外层扩展分区项也同步伸缩；增长撞上后继
+  分区/EBR 报 `422`。非 FAT16 分区、引导码与未动间隙逐字节保持。
+- 调容与普通写一样走临时文件 + `fsync` + 原子替换，提交后立即全量重校验。
 
 ### POST /disks/{name}/compact
 把全部已分配簇在线搬移到数据区连续前缀。返回前后统计：

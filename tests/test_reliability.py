@@ -125,6 +125,142 @@ class CrashConsistencyTests(unittest.TestCase):
         )
 
 
+class CardReliabilityTests(unittest.TestCase):
+    """Card imports/exports/resizes keep the same crash/memory guarantees."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.store_dir = os.path.join(self.tmp, "store")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _card(self) -> bytes:
+        from app.fat16.builder import CardBuilder
+        card = CardBuilder(65536)
+        card.add_fat_content(
+            lambda b: b.add_file(b"KEEP    BIN", payload("keep", b.bpc * 3)),
+        )
+        return card.build()
+
+    def test_card_hard_stop_mid_resize_keeps_before_state(self):
+        from app.fat16.resize import plan_resize
+        image = self._card()
+        store = DiskStore(self.store_dir)
+        store.import_image("card", _BytesReader(image), len(image))
+        path = os.path.join(self.store_dir, "card.img")
+        before = open(path, "rb").read()
+
+        h, editor, parsed = store.open_editor("card")
+        plan = plan_resize(parsed, parsed.geo.total_sectors + 4096)
+        editor.begin()
+        from app.fat16 import resize as resize_mod
+        resize_mod._apply(editor, plan)
+        # simulate a hard stop: drop the descriptor, keep the scratch file
+        editor.f.flush()
+        editor.f.close()
+        editor.f = None
+        store2 = DiskStore(self.store_dir)
+        self.assertEqual(
+            [n for n in os.listdir(self.store_dir) if n.startswith(".fat16-")],
+            [],
+        )
+        self.assertEqual(open(path, "rb").read(), before)
+        with open(path, "rb") as f:
+            DiskStore.parse_container(path)
+
+    def test_card_export_during_writes_is_never_torn(self):
+        import threading
+        image = self._card()
+        store = DiskStore(self.store_dir)
+        store.import_image("card", _BytesReader(image), len(image))
+        errors: list[Exception] = []
+
+        def writer():
+            try:
+                for i in range(4):
+                    h, editor, _ = store.open_editor("card")
+                    data = payload(f"w{i}", 700)
+                    pos = {"p": 0}
+
+                    def rd(n):
+                        chunk = data[pos["p"]:pos["p"] + n]
+                        pos["p"] += len(chunk)
+                        return chunk
+
+                    with h.lock.write_lock():
+                        editor.begin()
+                        editor.write_file(
+                            [f"W{i}.TXT".encode().decode()], rd, len(data),
+                            False,
+                        )
+                        editor.commit()
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def reader():
+            try:
+                for _ in range(4):
+                    h, f, size = store.export_stream("card")
+                    try:
+                        blob = f.read()
+                    finally:
+                        f.close()
+                        h.lock.release_read()
+                    from app.fat16.store import parse_container_file
+                    import io
+                    parse_container_file(io.BytesIO(blob), len(blob))
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer), threading.Thread(
+            target=reader)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        self.assertFalse(errors)
+
+    def test_card_export_memory_flat(self):
+        # Same FAT16 cluster count, cards twice as large: the card tail is
+        # streamed, so extra card bytes must cost no additional memory.
+        from app.fat16.builder import CardBuilder
+        results = {}
+        for size in (65536, 131072):
+            card = CardBuilder(size)
+            card.add_fat_content(
+                lambda b: b.add_file(b"A       TXT", payload("a", b.bpc)),
+            )
+            image = card.build()
+            path = os.path.join(self.tmp, f"m{size}.img")
+            with open(path, "wb") as f:
+                f.write(image)
+            with open(path, "rb") as f:
+                parsed = DiskStore.parse_container(path)
+            ed = FatEditor(path, parsed, base=parsed.base_offset,
+                           validator=DiskStore._validator_for(path))
+            tracemalloc.start()
+            ed.begin()
+            base_mem, _ = tracemalloc.get_traced_memory()
+            total = 0
+            chunk = ed.f.read(64 * 1024)
+            while chunk:
+                total += len(chunk)
+                chunk = ed.f.read(64 * 1024)
+            _, peak = tracemalloc.get_traced_memory()
+            ed.rollback()
+            tracemalloc.stop()
+            results[size] = (peak - base_mem, total)
+        (small, (small_peak, _)), (big, (big_peak, big_total)) = sorted(
+            results.items(),
+        )
+        self.assertGreater(big_total, small)
+        self.assertLess(
+            big_peak, small_peak + 256 * 1024,
+            "card transaction memory scaled with card byte length",
+        )
+
+
 class BoundedMemoryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

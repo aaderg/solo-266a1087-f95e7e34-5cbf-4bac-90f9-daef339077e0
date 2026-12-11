@@ -97,3 +97,33 @@ class NotFoundError(FatError):
 
 class ConflictError(FatError):
     code = "conflict"
+
+
+class PartitionError(FatError):
+    """Malformed MBR/EBR partition table (entry fields, overlap, extras)."""
+    code = "invalid_partition_table"
+
+
+class PartitionOverlapError(PartitionError):
+    code = "partition_overlap"
+
+
+class EbrChainError(PartitionError):
+    code = "invalid_ebr_chain"
+
+
+class NoFat16PartitionError(PartitionError):
+    code = "no_fat16_partition"
+
+
+class MultipleFat16PartitionsError(PartitionError):
+    code = "multiple_fat16_partitions"
+
+
+class NestedDiskError(PartitionError):
+    code = "nested_disk"
+
+
+class ResizeError(FatError):
+    """A resize request would leave the FAT16 volume in an illegal state."""
+    code = "invalid_resize"
